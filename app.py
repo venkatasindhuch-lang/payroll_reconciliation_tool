@@ -1,8 +1,10 @@
+import csv
+import hashlib
 import io
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from datetime import date
+from datetime import date, datetime
 import os
 import itertools
 
@@ -220,6 +222,17 @@ def _token_score(a, b):
     return len(a_tokens & b_tokens) / len(a_tokens | b_tokens)
 
 
+# Columns that look like an employee pay field but hold something else.
+_EMPLOYER_TOKENS = {"employer", "employers", "er", "ers"}
+_CUMULATIVE_TOKENS = {"ytd", "cumulative"}
+
+# A header made only of these words plus "tax" is the income tax deducted, e.g. "Tax this month".
+_TAX_COMPANION_TOKENS = {
+    "tax", "paye", "income", "employee", "ee", "deducted", "deduction", "withheld", "amount",
+    "total", "paid", "due", "this", "month", "monthly", "week", "weekly", "demo", "sample", "test",
+}
+
+
 def suggest_carrr_field(header):
     normalized = normalize_header(header)
     if not normalized:
@@ -227,6 +240,12 @@ def suggest_carrr_field(header):
 
     if normalized in _ALIAS_LOOKUP:
         return _ALIAS_LOOKUP[normalized], "High", 1.0
+
+    header_tokens = set(normalized.split())
+    if header_tokens & (_EMPLOYER_TOKENS | _CUMULATIVE_TOKENS) or "to date" in normalized:
+        return None, "Low", 0.0
+    if "tax" in header_tokens and header_tokens <= _TAX_COMPANION_TOKENS:
+        return "PAYE", "High", 0.95
 
     best_field = None
     best_score = 0.0
@@ -254,6 +273,12 @@ def suggest_carrr_field(header):
     if "gross" in tokens and ("pay" in tokens or "amount" in tokens or len(tokens) == 1):
         return "Gross Pay", "High", max(best_score, 0.94)
 
+    # "Hours" alone is not overtime, and total deductions are not the "other" deductions.
+    if best_field == "Overtime Hours" and not tokens & {"ot", "overtime", "extra", "additional"}:
+        return None, "Low", round(best_score, 2)
+    if best_field == "Other Deductions" and "total" in tokens and "other" not in tokens:
+        return None, "Low", round(best_score, 2)
+
     if best_score >= 0.86:
         confidence = "High"
     elif best_score >= 0.68:
@@ -268,6 +293,8 @@ def make_unique_headers(values):
     seen = {}
     headers = []
     for i, value in enumerate(values):
+        if isinstance(value, (datetime, date)) and pd.notna(value):
+            value = value.strftime("%Y-%m-%d")
         base = str(value).strip() if pd.notna(value) else ""
         if not base or base.lower().startswith("unnamed"):
             base = f"Column {i + 1}"
@@ -320,9 +347,46 @@ def dataframe_from_raw(raw_df):
     return clean_columns(df), header_row + 1
 
 
+_TOTAL_LABEL = r"(grand |sub ?|overall |report |column |payroll )?totals?"
+
+
+def _is_total_id(value):
+    return bool(re.fullmatch(_TOTAL_LABEL + r"( .*)?", normalize_header("" if pd.isna(value) else value)))
+
+
+def _is_total_label(value):
+    # Stricter than an ID, so a department such as "Total Rewards" is not a total.
+    return bool(re.fullmatch(_TOTAL_LABEL, normalize_header("" if pd.isna(value) else value)))
+
+
+def drop_total_rows(df, mapping):
+    """Remove report total rows so they are not treated as an employee.
+
+    A row is a total when its Employee ID says so, or when it has no Employee ID
+    and another cell is labelled as a total. Returns the rows kept and the number removed.
+    """
+    id_col = next((col for col, target in mapping.items() if target == "Employee ID"), None)
+    if id_col is None or df.empty:
+        return df, 0
+    ids = df[id_col]
+    blank_id = ids.fillna("").astype(str).str.strip().eq("")
+    any_label = df.apply(lambda row: any(_is_total_label(v) for v in row), axis=1)
+    is_total = ids.map(_is_total_id).astype(bool) | (blank_id & any_label)
+    return df[~is_total].reset_index(drop=True), int(is_total.sum())
+
+
+def _clean_employee_id(value):
+    """Whole numbers read as decimals (1001.0) must still match 1001."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return value
+
+
 def apply_mapping(df, mapping):
     selected = {client: target for client, target in mapping.items() if target and target != "Ignore"}
     mapped = df[list(selected.keys())].rename(columns=selected).copy()
+    if "Employee ID" in mapped.columns:
+        mapped["Employee ID"] = mapped["Employee ID"].map(_clean_employee_id)
     # Convert first/last name inputs into Employee Name where possible.
     if "Employee Name" not in mapped.columns and ("First Name" in mapped.columns or "Last Name" in mapped.columns):
         first = mapped["First Name"].fillna("").astype(str).str.strip() if "First Name" in mapped.columns else ""
@@ -363,18 +427,29 @@ def _find_column_by_aliases(df, aliases):
     return None
 
 
+_MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december"
+_DATE_HEADER = re.compile(
+    r"((mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)[a-z]*,? +)?"
+    r"(\d{4}-\d{1,2}-\d{1,2}( 00:00:00)?"
+    r"|\d{1,2}[/.-]\d{1,2}([/.-]\d{2,4})?"
+    rf"|\d{{1,2}}(st|nd|rd|th)?[ -]({_MONTHS})([ -]\d{{2,4}})?)"
+)
+
+
+def _is_day_column(col):
+    """True for a timesheet day column: a weekday name (Mon, Tuesday hours) or a date."""
+    text = re.sub(r" \(\d+\)$", "", str(col).strip().lower())
+    norm = normalize_header(text)
+    for aliases in WEEKDAY_PATTERNS.values():
+        for alias in aliases:
+            if re.fullmatch(rf"{re.escape(alias)}( hrs?| hours?| time)?", norm):
+                return True
+    return bool(_DATE_HEADER.fullmatch(text))
+
+
 def detect_weekday_columns(df):
-    found = {}
-    for label, aliases in WEEKDAY_PATTERNS.items():
-        for col in df.columns:
-            norm = normalize_header(col)
-            for alias in aliases:
-                if re.fullmatch(rf"{re.escape(alias)}( hrs?| hours?| time)?", norm):
-                    found[label] = col
-                    break
-            if label in found:
-                break
-    return found
+    """Return every day column, so timesheets covering several weeks are counted in full."""
+    return {col: col for col in df.columns if _is_day_column(col)}
 
 
 def detect_source_type(df):
@@ -437,7 +512,7 @@ def enrich_timesheet_fields(raw_df, mapped_df, meta):
     if weekdays:
         day_values = []
         for col in weekdays.values():
-            day_values.append(pd.to_numeric(raw_df[col], errors="coerce").fillna(0.0))
+            day_values.append(numeric(raw_df[col]))
         if day_values:
             total_hours = sum(day_values)
             mapped["Total Hours"] = total_hours.round(2)
@@ -445,7 +520,7 @@ def enrich_timesheet_fields(raw_df, mapped_df, meta):
 
     standard_hours = None
     if std_col:
-        standard_hours = pd.to_numeric(raw_df[std_col], errors="coerce").fillna(0.0)
+        standard_hours = numeric(raw_df[std_col])
         mapped["Standard Hours"] = standard_hours.round(2)
         derived.append("Standard Hours")
 
@@ -454,14 +529,14 @@ def enrich_timesheet_fields(raw_df, mapped_df, meta):
         derived.append("Overtime Hours")
 
     if rate_col:
-        rate = pd.to_numeric(raw_df[rate_col], errors="coerce").fillna(0.0)
+        rate = numeric(raw_df[rate_col])
         mapped["Hourly Rate"] = rate.round(2)
         derived.append("Hourly Rate")
     else:
         rate = None
 
     if factor_col:
-        factor = pd.to_numeric(raw_df[factor_col], errors="coerce").fillna(1.0)
+        factor = parse_numbers(raw_df[factor_col]).fillna(1.0)
         mapped["Overtime Multiplier"] = factor.round(3)
         derived.append("Overtime Multiplier")
     else:
@@ -469,7 +544,7 @@ def enrich_timesheet_fields(raw_df, mapped_df, meta):
 
     if "Overtime Pay" not in mapped.columns and "Overtime Hours" in mapped.columns and rate is not None:
         use_factor = factor if factor is not None else 1.0
-        mapped["Overtime Pay"] = (pd.to_numeric(mapped["Overtime Hours"], errors="coerce").fillna(0.0) * rate * use_factor).round(2)
+        mapped["Overtime Pay"] = (numeric(mapped["Overtime Hours"]) * rate * use_factor).round(2)
         derived.append("Overtime Pay")
 
     return clean_columns(mapped), derived
@@ -478,6 +553,10 @@ def enrich_timesheet_fields(raw_df, mapped_df, meta):
 def auto_detect_and_prepare(df, file_name, key_prefix, role="input"):
     source_type, source_meta = detect_source_type(df)
     base_mapping, suggestions = build_auto_mapping(df)
+    df, total_rows = drop_total_rows(df, base_mapping)
+
+    # Manual choices belong to one column layout. A file with other columns starts fresh.
+    layout_key = content_key(*[str(c) for c in df.columns])
 
     # Allow advanced overrides but keep them out of the normal workflow.
     mapping = dict(base_mapping)
@@ -499,8 +578,6 @@ def auto_detect_and_prepare(df, file_name, key_prefix, role="input"):
         for col, suggested, confidence, score in suggestions
         if confidence != "High" and suggested is not None
     ]
-    unmapped = [col for col, suggested, confidence, score in suggestions if mapping.get(col) == "Ignore"]
-
     if has_id and has_name and (payroll_values or source_type == "Timesheet"):
         overall_confidence = "High"
     elif has_id and has_name:
@@ -518,6 +595,8 @@ def auto_detect_and_prepare(df, file_name, key_prefix, role="input"):
     detected_names = [v for v in mapping.values() if v != "Ignore"] + initial_derived
     if detected_names:
         st.success("CARRR understood: " + ", ".join(dict.fromkeys(detected_names)))
+    if total_rows:
+        st.caption(f"{total_rows} total row(s) left out, so they are not counted as employees.")
 
     # Timesheet components are calculation inputs, not payroll fields the user should map manually.
     timesheet_component_cols = set()
@@ -542,7 +621,7 @@ def auto_detect_and_prepare(df, file_name, key_prefix, role="input"):
                 "Detected field",
                 options,
                 index=options.index(default_value) if default_value in options else 0,
-                key=f"v25_{key_prefix}_auto_{i}",
+                key=f"v25_{key_prefix}_{layout_key}_auto_{i}",
                 label_visibility="collapsed",
             )
             right.markdown(f"{confidence}")
@@ -551,6 +630,15 @@ def auto_detect_and_prepare(df, file_name, key_prefix, role="input"):
             st.caption("Automatically used for timesheet calculations: " + ", ".join(sorted(timesheet_component_cols)))
         if visible_rows == 0:
             st.caption("No payroll-field overrides are needed for this source.")
+
+    # Say which number columns are left out, so a pay column is never skipped silently.
+    unmapped = [col for col, target in mapping.items() if target == "Ignore" and col not in timesheet_component_cols]
+    unused_numbers = [col for col in unmapped if parse_numbers(df[col]).notna().any()]
+    if unused_numbers:
+        st.info(
+            "Number columns CARRR did not use: " + ", ".join(unused_numbers)
+            + ". If one of these is a pay value, choose its field under Advanced · Review detected fields."
+        )
 
     # Resolve duplicate targets automatically. Prefer the column chosen by CARRR's
     # base auto-detection; otherwise keep the highest-confidence candidate.
@@ -943,6 +1031,9 @@ def _prepare_image_for_ocr(image):
     if img.width < 1800:
         scale = 1800 / max(img.width, 1)
         img = img.resize((int(img.width * scale), int(img.height * scale)))
+    elif img.width > 3000:
+        scale = 3000 / img.width
+        img = img.resize((int(img.width * scale), int(img.height * scale)))
     if ImageEnhance is not None:
         img = ImageEnhance.Sharpness(img).enhance(1.5)
         img = ImageEnhance.Contrast(img).enhance(1.15)
@@ -1077,8 +1168,14 @@ def _meaningful_ocr_tokens(tokens):
     return work
 
 
+def _ocr_text_scale(tokens):
+    """Text size relative to an 1800px scan, so distance limits also fit larger print."""
+    return max(1.0, float(tokens["height"].median() or 18) / 18.0)
+
+
 def _header_candidates_in_band(tokens, y_start, y_end):
     """Recognise fields across multiple OCR lines inside one visual header band."""
+    text_scale = _ocr_text_scale(tokens)
     band = tokens[(tokens["top"] >= y_start) & (tokens["top"] <= y_end)].copy()
     band = band[
         band["text"].astype(str).str.contains(r"[A-Za-z0-9]", regex=True, na=False)
@@ -1103,13 +1200,13 @@ def _header_candidates_in_band(tokens, y_start, y_end):
             bottom = max(x["top"] + x["height"] for x in combo)
             centers = [x["left"] + x["width"] / 2.0 for x in combo]
 
-            if right - left > 220 or bottom - top > 75:
+            if right - left > 220 * text_scale or bottom - top > 75 * text_scale:
                 continue
-            if size > 1 and max(centers) - min(centers) > 185:
+            if size > 1 and max(centers) - min(centers) > 185 * text_scale:
                 continue
 
             # Use visual reading order. A second line below a word is read after it.
-            ordered = sorted(combo, key=lambda x: (round(x["top"] / 18.0), x["left"]))
+            ordered = sorted(combo, key=lambda x: (round(x["top"] / (18.0 * text_scale)), x["left"]))
             phrase = " ".join(x["text"] for x in ordered).strip()
             field, semantic_score = _scan_phrase_field(phrase)
             if not field:
@@ -1139,7 +1236,7 @@ def _header_candidates_in_band(tokens, y_start, y_end):
         rank = (
             c["score"],
             c["ocr_conf"] / 100.0,
-            -c["width"] / 220.0,
+            -c["width"] / (220.0 * text_scale),
             -c["token_count"] / 3.0,
         )
         if field not in selected or rank > selected[field][0]:
@@ -1208,12 +1305,14 @@ def _find_spatial_header(tokens):
 
     # Scan overlapping visual bands. Paper timesheet headers often occupy 2-3
     # printed lines, so requiring one OCR line is too strict.
-    min_y = int(max(0, work["top"].quantile(0.02)))
+    # Start a little higher, since one header word can sit above the rest.
+    min_y = int(max(0, work["top"].quantile(0.02) - 20))
     max_y = int(work["top"].quantile(0.55))
     best = None
+    band_height = int(80 * _ocr_text_scale(work))
 
     for y_start in range(min_y, max_y + 1, 10):
-        fields = _header_candidates_in_band(work, y_start, y_start + 80)
+        fields = _header_candidates_in_band(work, y_start, y_start + band_height)
         names = {f["field"] for f in fields}
 
         has_id = "Employee ID" in names
@@ -1251,7 +1350,7 @@ def _find_spatial_header(tokens):
         f["bottom"] for f in fields
         if not f.get("inferred") and f.get("bottom", 0) > 0
     ]
-    header_bottom = max(detected_bottoms) if detected_bottoms else best[1] + 80
+    header_bottom = max(detected_bottoms) if detected_bottoms else best[1] + band_height
     return fields, header_bottom
 
 
@@ -1269,7 +1368,7 @@ def _cluster_data_rows(tokens, header_bottom):
 
     # Employee rows in a scanned table normally have a much larger gap between
     # rows than the small top/bottom OCR variation inside one row.
-    tolerance = max(14.0, min(22.0, float(work["height"].median() or 18) * 0.9))
+    tolerance = max(14.0, min(22.0 * _ocr_text_scale(work), float(work["height"].median() or 18) * 0.9))
 
     for rec in work.to_dict("records"):
         cy = float(rec["cy"])
@@ -1439,6 +1538,8 @@ def render_ocr_verification(uploaded_file, key_prefix):
         "Review the values below. OCR data is not used until you explicitly approve it."
     )
 
+    # Tie the extracted table, edits and approval to this exact file.
+    key_prefix = f"{key_prefix}_{content_key(uploaded_file.getvalue())}"
     cache_key = f"{key_prefix}_ocr_candidate"
     if cache_key not in st.session_state:
         try:
@@ -1489,34 +1590,97 @@ def render_ocr_verification(uploaded_file, key_prefix):
     return None
 
 
+def _decode_text(raw):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+_BLANK_TEXT = {"", "NA", "N/A", "#N/A", "NULL", "null", "NaN", "nan", "None", "<NA>"}
+
+
+def read_delimited(raw, delimiters):
+    """Read delimited text whose rows may differ in length, such as a title above the headers."""
+    text = _decode_text(raw)
+    best_rows, best_score = None, -1
+    for delimiter in delimiters:
+        rows = [row for row in csv.reader(io.StringIO(text), delimiter=delimiter) if row]
+        widths = [len(row) for row in rows if len(row) > 1]
+        # The right delimiter gives many rows of the same width.
+        score = max((widths.count(w) * w for w in set(widths)), default=0)
+        if score > best_score:
+            best_rows, best_score = rows, score
+    if not best_rows:
+        raise ValueError("This file is empty.")
+    width = max(len(row) for row in best_rows)
+    return pd.DataFrame(
+        [[None if v.strip() in _BLANK_TEXT else v for v in row] + [None] * (width - len(row)) for row in best_rows],
+        dtype=object,
+    )
+
+
+def read_excel_tabs(uploaded_file):
+    """Read every tab that holds an employee table. Returns {tab: dataframe} and the best tab."""
+    sheets = pd.read_excel(io.BytesIO(uploaded_file.getvalue()), sheet_name=None, header=None, dtype=object)
+    tabs, scores = {}, {}
+    for sheet_name, raw in sheets.items():
+        raw = raw.dropna(how="all")
+        if raw.empty:
+            continue
+        df, header_row = dataframe_from_raw(raw)
+        # Rows above may be blank, so report the row number Excel shows.
+        df.attrs["detected_header_row"] = int(raw.index[header_row - 1]) + 1
+        fields = {target for target in build_auto_mapping(df)[0].values() if target != "Ignore"}
+        tabs[sheet_name] = df
+        scores[sheet_name] = (
+            "Employee ID" in fields,
+            len(fields & set(RECON_FIELDS)),
+            len(fields) + len(detect_weekday_columns(df)),
+        )
+    if not tabs:
+        raise ValueError("This workbook is empty.")
+    best = max(tabs, key=lambda tab: scores[tab])
+    employee_tabs = {tab: df for tab, df in tabs.items() if scores[tab][0]}
+    return employee_tabs or {best: tabs[best]}, best
+
+
+def read_source(uploaded_file, key_prefix):
+    """Read an upload, letting the user pick the tab when a workbook has several employee tables."""
+    if not uploaded_file.name.lower().endswith((".xlsx", ".xls")):
+        return read_upload(uploaded_file)
+    tabs, best = read_excel_tabs(uploaded_file)
+    if len(tabs) == 1:
+        return tabs[best]
+    names = list(tabs)
+    chosen = st.selectbox(
+        f"Tab to use from {uploaded_file.name}",
+        names,
+        index=names.index(best),
+        key=f"{key_prefix}_tab_{content_key(uploaded_file.getvalue())}",
+        help="This workbook has more than one employee table. CARRR uses one tab at a time.",
+    )
+    return tabs[chosen]
+
+
 def read_upload(uploaded_file):
     """Universal structured-source reader used before AND after payroll."""
     name = uploaded_file.name.lower()
 
-    if name.endswith(".csv"):
-        raw = pd.read_csv(uploaded_file, header=None, dtype=object)
-        df, header_row = dataframe_from_raw(raw)
-        df.attrs["detected_header_row"] = header_row
-        return df
-
-    if name.endswith(".tsv"):
-        raw = pd.read_csv(uploaded_file, sep="\t", header=None, dtype=object)
-        df, header_row = dataframe_from_raw(raw)
-        df.attrs["detected_header_row"] = header_row
-        return df
-
-    if name.endswith(".txt"):
-        # Auto-detect comma/tab/semicolon/pipe delimited text.
-        raw = pd.read_csv(uploaded_file, sep=None, engine="python", header=None, dtype=object)
+    if name.endswith((".csv", ".tsv", ".txt")):
+        delimiters = "\t" if name.endswith(".tsv") else ",;\t|"
+        raw = read_delimited(uploaded_file.getvalue(), delimiters)
         df, header_row = dataframe_from_raw(raw)
         df.attrs["detected_header_row"] = header_row
         return df
 
     if name.endswith((".xlsx", ".xls")):
-        raw = pd.read_excel(uploaded_file, header=None, dtype=object)
-        df, header_row = dataframe_from_raw(raw)
-        df.attrs["detected_header_row"] = header_row
-        return df
+        tabs, best = read_excel_tabs(uploaded_file)
+        return tabs[best]
 
     if name.endswith(".docx"):
         if Document is None:
@@ -1538,7 +1702,7 @@ def read_upload(uploaded_file):
 
     if name.endswith(".json"):
         try:
-            obj = pd.read_json(io.BytesIO(uploaded_file.getvalue()))
+            obj = pd.read_json(io.BytesIO(uploaded_file.getvalue()), dtype=False)
             return clean_columns(obj)
         except Exception:
             import json
@@ -1606,8 +1770,40 @@ def inspect_unstructured_source(uploaded_file):
     }
 
 
+def content_key(*parts):
+    """Short fingerprint used to tie on-screen choices to the data they were made for."""
+    digest = hashlib.sha256()
+    for part in parts:
+        data = part if isinstance(part, bytes) else str(part).encode("utf-8", "replace")
+        digest.update(len(data).to_bytes(8, "big") + data)
+    return digest.hexdigest()[:12]
+
+
+_NUMBER_TEXT = re.compile(r"[+-]?(\d{1,3}(,\d{3})+|\d+)?(\.\d*)?")
+
+
+def _parse_number(value):
+    """Read 2500, "2,500.00", "£2,500.00", "-£5" and "(5.00)". Anything else is not a number."""
+    if pd.isna(value):
+        return float("nan")
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = re.sub(r"[£$€\s]|gbp", "", str(value), flags=re.IGNORECASE)
+    negative = text.startswith("(") and text.endswith(")")
+    if negative:
+        text = text[1:-1]
+    if not re.search(r"\d", text) or not _NUMBER_TEXT.fullmatch(text):
+        return float("nan")
+    number = float(text.replace(",", ""))
+    return -number if negative else number
+
+
+def parse_numbers(series):
+    return series.map(_parse_number).astype(float)
+
+
 def numeric(series):
-    return pd.to_numeric(series, errors="coerce").fillna(0.0)
+    return parse_numbers(series).fillna(0.0)
 
 
 def safe_text(series):
@@ -1684,7 +1880,7 @@ def check_payroll(df, label):
     # Numeric sanity checks for available pay fields.
     for col in ["Gross Pay", "Salary", "PAYE", "Employee NI", "Pension", "Other Deductions", "Net Pay", "Overtime", "Overtime Pay", "Overtime Hours", "Bonus"]:
         if col in df.columns:
-            raw = pd.to_numeric(df[col], errors="coerce")
+            raw = parse_numbers(df[col])
             bad = raw.isna() & safe_text(df[col]).ne("")
             for idx in df.index[bad]:
                 add_issue(rows, "Fail", f"Invalid {col}", f"{col} is not numeric.", ids.loc[idx], names.loc[idx], "CHECK")
@@ -1693,6 +1889,14 @@ def check_payroll(df, label):
         add_issue(rows, "Pass", f"{label}: validation", "No validation issues detected in the supplied columns.", source="CHECK")
 
     return pd.DataFrame(rows)
+
+
+def add_negative_pay_issues(rows, df, ids, names):
+    for col in ["Gross Pay", "Net Pay"]:
+        if col in df.columns:
+            pay = numeric(df[col])
+            for idx in df.index[pay.lt(0)]:
+                add_issue(rows, "Fail", f"Negative {col.lower()}", f"{col} is -£{abs(pay.loc[idx]):,.2f}.", ids.loc[idx], names.loc[idx], "ANALYSE")
 
 
 def analyse_payroll(expected, processed, overtime_limit, pay_change_pct, overtime_hours_limit):
@@ -1710,11 +1914,7 @@ def analyse_payroll(expected, processed, overtime_limit, pay_change_pct, overtim
     for idx in proc.index[dup]:
         add_issue(rows, "Fail", "Duplicate employee", "Duplicate employee appears in processed payroll.", proc.loc[idx, "Employee ID"], proc_names.loc[idx], "ANALYSE")
 
-    # Negative net pay
-    if "Net Pay" in proc.columns:
-        net = numeric(proc["Net Pay"])
-        for idx in proc.index[net.lt(0)]:
-            add_issue(rows, "Fail", "Negative net pay", f"Net pay is £{net.loc[idx]:,.2f}.", proc.loc[idx, "Employee ID"], proc_names.loc[idx], "ANALYSE")
+    add_negative_pay_issues(rows, proc, proc["Employee ID"], proc_names)
 
     # High overtime amount.
     overtime_col = None
@@ -1744,7 +1944,7 @@ def analyse_payroll(expected, processed, overtime_limit, pay_change_pct, overtim
         )
         merged[f"{pay_col} Processed"] = numeric(merged[pay_col])
         base = merged[f"{pay_col} Expected"].abs()
-        merged["Change %"] = ((merged[f"{pay_col} Processed"] - merged[f"{pay_col} Expected"]).abs() / base.replace(0, pd.NA) * 100).fillna(0)
+        merged["Change %"] = ((merged[f"{pay_col} Processed"] - merged[f"{pay_col} Expected"]).abs() / base.where(base.gt(0)) * 100).fillna(0)
         big = merged["Change %"].gt(pay_change_pct)
         name_lookup = proc.set_index("Employee ID").get("Employee Name", pd.Series(dtype=object)) if "Employee Name" in proc.columns else pd.Series(dtype=object)
         for idx in merged.index[big]:
@@ -1762,12 +1962,18 @@ def analyse_payroll(expected, processed, overtime_limit, pay_change_pct, overtim
         for idx in proc.index[unexpected]:
             add_issue(rows, "Fail", "Unexpected payment / employee", "Employee appears in processed payroll but not in expected payroll.", proc.loc[idx, "Employee ID"], proc_names.loc[idx], "ANALYSE")
 
-    # Leaver payment check when a status field exists.
-    status_col = next((c for c in ["Employment Status", "Employee Status", "Starter/Leaver", "Status"] if c in proc.columns), None)
-    if status_col and "Net Pay" in proc.columns:
-        status = safe_text(proc[status_col]).str.lower()
+    # Leaver payment check. Use the output's own status, or the one in the payroll input.
+    status_cols = ["Employment Status", "Employee Status", "Starter/Leaver", "Status"]
+    status_col = next((c for c in status_cols if c in proc.columns), None)
+    status = safe_text(proc[status_col]) if status_col else None
+    if status is None and "Employee ID" in expected.columns:
+        status_col = next((c for c in status_cols if c in expected.columns), None)
+        if status_col:
+            lookup = dict(zip(safe_text(expected["Employee ID"]), safe_text(expected[status_col])))
+            status = proc["Employee ID"].map(lookup).fillna("")
+    if status is not None and "Net Pay" in proc.columns:
         net = numeric(proc["Net Pay"])
-        leaver_paid = status.str.contains("leaver|left|terminated|inactive", regex=True) & net.gt(0)
+        leaver_paid = status.str.lower().str.contains("leaver|left|terminated|inactive", regex=True) & net.gt(0)
         for idx in proc.index[leaver_paid]:
             add_issue(rows, "Warning", "Leaver payment", f"{status_col} indicates a leaver/inactive employee but net pay is £{net.loc[idx]:,.2f}.", proc.loc[idx, "Employee ID"], proc_names.loc[idx], "ANALYSE")
 
@@ -1775,6 +1981,41 @@ def analyse_payroll(expected, processed, overtime_limit, pay_change_pct, overtim
         add_issue(rows, "Pass", "Automated analysis", "No analytical exceptions detected using the selected thresholds.", source="ANALYSE")
 
     return pd.DataFrame(rows)
+
+
+def new_output_analysis(analysis_output, before_items):
+    """Keep output findings that are not already reported elsewhere.
+
+    Unexpected and duplicate employees come from the reconciliation itself, and high
+    overtime already raised on the payroll input does not need a second review.
+    """
+    items = attention_only(analysis_output)
+    if items.empty:
+        return items
+    items = items[~items["Check / Issue"].isin(["Duplicate employee", "Unexpected payment / employee"])]
+    seen = set()
+    if not before_items.empty:
+        overtime = before_items["Check / Issue"].str.contains("overtime", case=False)
+        seen = set(before_items.loc[overtime, "Employee ID"])
+    repeated = items["Check / Issue"].str.contains("overtime", case=False) & items["Employee ID"].isin(seen)
+    return items[~repeated].copy()
+
+
+CORE_PAY_FIELDS = ["Gross Pay", "PAYE", "Employee NI", "Pension", "Net Pay"]
+
+
+def missing_column_items(expected, processed):
+    """Raise a review item for each pay column in the input that the output does not have."""
+    rows = []
+    for field in RECON_FIELDS:
+        if field in expected.columns and field not in processed.columns:
+            add_issue(
+                rows,
+                "Fail" if field in CORE_PAY_FIELDS else "Warning",
+                f"{field} not compared",
+                f"{field} is in the payroll input but missing or empty in the pre-release output, so it was not checked.",
+            )
+    return pd.DataFrame(rows, columns=["Source", "Status", "Employee ID", "Employee Name", "Check / Issue", "Detail"])
 
 
 def _normalised_employee_ids(df):
@@ -2030,6 +2271,7 @@ def analyse_input_payroll(df, overtime_limit=500.0, overtime_hours_limit=20.0, b
     dup=ids.ne("") & ids.duplicated(keep=False)
     for idx in df.index[dup]:
         add_issue(rows,"Fail","Duplicate employee","Employee ID appears more than once in payroll input.",ids.loc[idx],names.loc[idx],"ANALYSE")
+    add_negative_pay_issues(rows,df,ids,names)
     for col,label,limit in [("Overtime Pay","High overtime pay",overtime_limit),("Overtime","High overtime",overtime_limit),("Overtime Hours","High overtime hours",overtime_hours_limit),("Bonus","High bonus",bonus_limit)]:
         if col in df.columns:
             vals=numeric(df[col])
@@ -2097,7 +2339,7 @@ verification_items=[]
 
 for file_index, source_file in enumerate(input_files):
     try:
-        source_df=clean_columns(read_upload(source_file))
+        source_df=clean_columns(read_source(source_file,f"input_{file_index}"))
         structured_sources.append((source_file.name, source_df, file_index))
     except Exception as exc:
         lower_name = source_file.name.lower()
@@ -2200,7 +2442,7 @@ if not output_file:
     st.stop()
 
 try:
-    processed_raw=clean_columns(read_upload(output_file))
+    processed_raw=clean_columns(read_source(output_file,"output"))
 except Exception as exc:
     lower_name = output_file.name.lower()
     if lower_name.endswith((".pdf", ".png", ".jpg", ".jpeg")):
@@ -2270,13 +2512,17 @@ with st.expander("Show source-validation details", expanded=not source_populatio
 
 common_fields=[f for f in RECON_FIELDS if f in expected.columns and f in processed.columns]
 if not common_fields:
-    st.error("The two files do not share a supported payroll value such as Gross Pay, PAYE, Pension or Net Pay.")
+    st.error(
+        "The two files do not share a supported payroll value such as Gross Pay, PAYE, Pension or Net Pay. "
+        "If the payroll input only has hours, add or choose a source that also has pay values."
+    )
     st.stop()
 
 with st.expander("Reconciliation settings",expanded=False):
-    s1,s2=st.columns(2)
+    s1,s2,s3=st.columns(3)
     fields=s1.multiselect("Fields to compare",common_fields,default=common_fields)
     tolerance=s2.number_input("Allowed difference (£)",min_value=0.0,value=0.01,step=0.01)
+    pay_change_pct=s3.number_input("Large pay change (%)",min_value=0.0,value=10.0,step=1.0)
 
 if not fields:
     st.warning("Select at least one field to compare.")
@@ -2292,12 +2538,22 @@ check_output=check_payroll(processed,"Pre-release output")
 reconciliation=reconcile(expected,processed,fields,tolerance)
 controls=control_totals(reconciliation,fields)
 recon_items=reconciliation_review_items(reconciliation)
-after_items=pd.concat([attention_only(check_output),attention_only(recon_items)],ignore_index=True)
+analysis_output=analyse_payroll(expected,processed,overtime_limit,pay_change_pct,overtime_hours_limit)
+missing_columns=missing_column_items(expected,processed)
+other_after_warnings=pd.concat(
+    [missing_columns,attention_only(check_output),new_output_analysis(analysis_output,before_items)],
+    ignore_index=True,
+)
+after_items=pd.concat([other_after_warnings,attention_only(recon_items)],ignore_index=True)
 all_items=pd.concat([before_items,after_items],ignore_index=True)
 
 exceptions_count=int(reconciliation["Overall Status"].eq("Exception").sum())
 matched_count=len(reconciliation)-exceptions_count
 net_variance=float(reconciliation["Net Pay Difference"].sum()) if "Net Pay Difference" in reconciliation.columns else 0.0
+
+if not missing_columns.empty:
+    not_compared=missing_columns["Check / Issue"].str.replace(" not compared","",regex=False)
+    st.error("Not compared, because the pre-release output has no values for: "+", ".join(not_compared)+". These block release until reviewed.")
 
 st.markdown("### CARRR result")
 r1,r2,r3,r4=st.columns(4)
@@ -2331,8 +2587,6 @@ if not mismatch_rows.empty:
 else:
     mismatch_summary = pd.DataFrame(columns=["Employee ID","Employee Name","Mismatch Type","What changed","Net Pay Difference","Action"])
 
-other_after_warnings = attention_only(check_output)
-
 st.markdown("### Fix First — Payroll Mismatches")
 if mismatch_summary.empty:
     st.success("No payroll value mismatches found.")
@@ -2365,6 +2619,19 @@ review_queue.insert(0,"Exception ID",[f"CARRR-{i+1:04d}" for i in range(len(revi
 review_queue["Reviewed"]=False
 review_queue["Review Status"]="Open"
 review_queue["Reviewer Note"]=""
+
+# Review decisions and approval belong to this exact data. Any change to the files, mapping,
+# thresholds or comparison settings gives new keys, so nothing approved earlier carries over.
+review_key=content_key(
+    expected.to_csv(index=False),processed.to_csv(index=False),
+    review_queue.to_csv(index=False),",".join(fields),tolerance,
+)
+previous_review_key=st.session_state.get("carrr_review_key")
+if previous_review_key not in (None,review_key):
+    st.session_state["carrr_review_reset"]=review_key
+st.session_state["carrr_review_key"]=review_key
+if st.session_state.get("carrr_review_reset")==review_key:
+    st.info("The payroll data or settings changed, so earlier review decisions and approval were cleared.")
 
 main_tab,mismatch_tab,warning_tab,detail_tab,review_tab,release_tab=st.tabs(["Overview","Fix First: Mismatches","Warnings","Reconciliation Detail","Review & Notes","Release Gate"])
 
@@ -2405,7 +2672,7 @@ with warning_tab:
             st.markdown(f"**Before-payroll warnings ({len(before_items)})**")
             st.dataframe(before_items[[c for c in ["Status","Employee ID","Employee Name","Check / Issue","Detail"] if c in before_items.columns]],use_container_width=True,hide_index=True)
         if not other_after_warnings.empty:
-            st.markdown(f"**Pre-release output warnings ({len(other_after_warnings)})**")
+            st.markdown(f"**Pre-release output issues ({len(other_after_warnings)})**")
             st.dataframe(other_after_warnings[[c for c in ["Status","Employee ID","Employee Name","Check / Issue","Detail"] if c in other_after_warnings.columns]],use_container_width=True,hide_index=True)
 
 with detail_tab:
@@ -2425,7 +2692,7 @@ with review_tab:
                 "Reviewed":st.column_config.CheckboxColumn("Reviewed"),
                 "Review Status":st.column_config.SelectboxColumn("Outcome",options=["Open","Resolved","Accepted"],required=True),
                 "Reviewer Note":st.column_config.TextColumn("Reviewer Note"),
-            },key="carrr_v2_review")
+            },key=f"carrr_v2_review_{review_key}")
         open_items=review_editor[(~review_editor["Reviewed"])|review_editor["Review Status"].eq("Open")]
         st.metric("Total review items still open",len(open_items))
 
@@ -2545,15 +2812,15 @@ with release_tab:
         "Approval status",
         ["Pending","Approved","Hold"],
         help="Approved can only produce READY TO RELEASE when CARRR's automated controls are clear.",
-        key="release_approval",
+        key=f"release_approval_{review_key}",
     )
 
-    c1=st.checkbox("Payroll inputs checked",key="release_inputs_checked")
-    c2=st.checkbox("All exceptions and warnings reviewed",key="release_exceptions_checked")
-    c3=st.checkbox("Reconciliation and control totals reviewed",key="release_recon_checked")
+    c1=st.checkbox("Payroll inputs checked",key=f"release_inputs_checked_{review_key}")
+    c2=st.checkbox("All exceptions and warnings reviewed",key=f"release_exceptions_checked_{review_key}")
+    c3=st.checkbox("Reconciliation and control totals reviewed",key=f"release_recon_checked_{review_key}")
     c4=st.checkbox(
         "I confirm the pre-release payroll is approved for release",
-        key="release_final_confirmation",
+        key=f"release_final_confirmation_{review_key}",
     )
 
     names_complete=bool(prepared_by.strip()) and bool(reviewed_by.strip())
@@ -2647,7 +2914,7 @@ with release_tab:
     }])
 
     report=to_excel_bytes(
-        summary_df,check_input,analysis_input,controls,reconciliation,
+        summary_df,check_input,pd.concat([analysis_input,analysis_output],ignore_index=True),controls,reconciliation,
         final_review,release_df,blockers_df
     )
     fp=(payroll_period.strip().replace(" ","_") if payroll_period.strip() else "payroll")
